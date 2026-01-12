@@ -112,15 +112,33 @@ Provides spatial diversity as vehicle moves
 #### 4. **Wire Protocol**
 ```
 Message Types:
-- PACKET_DISTRIBUTION: "I have packet X, everyone should retransmit it"
+- RX_NOTIFICATION: "I received packet X with RSSI Y"
+  * packet_id: Unique identifier
+  * rssi: Reception signal strength
+  * member_id: Who received it
+  * snr: Signal-to-noise ratio (optional)
+  * Used for intelligent TX decision making
+
+- PACKET_DISTRIBUTION: "Here is the full packet for those who didn't receive"
   * Contains full MeshPacket payload
   * Sender's member_id for tracking
   * Packet_id for deduplication
+  * Sent by node that received via radio to distribute to others
+
+- TX_DECISION: "Based on metrics, here's who should transmit"
+  * Selected transmitters (member_ids)
+  * Assigned delays for each
+  * Calculated by coordinator or distributed algorithm
+
+- RETRANSMIT_REQUEST: "Initial TX failed, need backup transmission"
+  * Packet_id of failed transmission
+  * Triggers fallback to more transmitters
+
 - CLUSTER_DISCOVERY: Auto-discover cluster members at startup
 - CLUSTER_HEARTBEAT: Periodic keepalive from each member
 - CLUSTER_SYNC: Synchronize state/configuration between members
 
-Simplified protocol: No election needed since ALL nodes retransmit
+Flexible protocol: Supports both simple (full diversity) and intelligent (adaptive) modes
 ```
 
 ### Operation Modes
@@ -136,49 +154,120 @@ Simplified protocol: No election needed since ALL nodes retransmit
 - Members share a Cluster ID
 - More flexibility but requires routing modifications
 
-### TX Coordination Strategy
+### TX Coordination Strategies
 
-**Philosophy**: ALL cluster members retransmit for maximum coverage and reliability
+The system supports multiple strategies to balance reliability and airtime efficiency:
 
-**Approach**: Distributed Retransmission with Staggered Timing
+#### **Strategy 1: Full Diversity (Maximum Reliability)** 🎯
+
+**Philosophy**: ALL cluster members retransmit for maximum coverage
+
+**When to use**: Critical messages, poor RF conditions, emergency communications
+
+#### **Strategy 2: Intelligent Selection (Airtime Efficient)** ⚡
+
+**Philosophy**: Select best transmitter(s) based on reception quality
+
+**When to use**: Normal traffic, good RF conditions, duty cycle constrained regions
+
+#### **Strategy 3: Adaptive Hybrid (Recommended)** 🌟
+
+**Philosophy**: Dynamically choose between full diversity and selective transmission based on conditions
+
+**How it works**: Use RSSI metrics shared via cable to make intelligent decisions
+
+---
+
+### Adaptive Hybrid Strategy (Detailed)
+
+**Approach**: Distributed Retransmission with Intelligent Scaling
 
 ```
-Scenario 1: Single node receives via radio
-─────────────────────────────────────────
-1. Node C (roof) receives packet via radio
-2. Node C immediately sends PACKET_DISTRIBUTION via cable
-3. Nodes A and B receive packet via cable (guaranteed delivery)
-4. ALL nodes schedule retransmission with staggered delays:
-   - Node A (member_id=1): delay = 0ms → transmits first
-   - Node B (member_id=2): delay = 2ms → transmits second
-   - Node C (member_id=3): delay = 4ms → transmits third
-5. Result: 3 transmissions from different physical locations
-   → Maximum spatial diversity
-   → ~99% delivery probability vs ~70% single node
+Scenario 1: Good reception - Single transmitter (Efficient)
+────────────────────────────────────────────────────────────
+1. Node C receives packet via radio (RSSI: -75 dBm) - GOOD signal
+2. Node C sends RX_NOTIFICATION to cluster: {packet_id, rssi: -75, member: 3}
+3. Nodes A and B did NOT receive the packet (blocked/out of range)
+4. Wait 50ms for other RX_NOTIFICATIONS
+5. Decision: Only one node received → Use BEST transmitter
+   - Node C has only/best RSSI → Node C transmits
+   - Nodes A and B remain silent (save airtime)
+6. Result: 1 transmission, airtime efficient
+   → If successful delivery confirmed: optimal
+   → If no ACK: Trigger fallback (see Scenario 4)
 
-Scenario 2: Multiple nodes receive same packet
-───────────────────────────────────────────────
-1. Nodes A and C both receive via radio simultaneously
-2. Both send PACKET_DISTRIBUTION via cable
-3. All nodes detect duplicate via packet_id matching
-4. Deduplication: Already processed → ignore duplicate
-5. ALL still retransmit once with their assigned delays
-6. Result: Still only 3 transmissions (dedup prevents extras)
+Scenario 2: Poor reception - Multiple transmitters (Reliable)
+──────────────────────────────────────────────────────────────
+1. Three nodes receive simultaneously:
+   - Node A: RSSI -92 dBm (POOR)
+   - Node B: RSSI -88 dBm (POOR)
+   - Node C: RSSI -90 dBm (POOR)
+2. All send RX_NOTIFICATION via cable with their RSSI values
+3. Wait 50ms to collect all notifications
+4. Decision: ALL RSSIs are poor (< -85 dBm threshold)
+   → Use FULL DIVERSITY for reliability
+5. ALL nodes retransmit with staggered delays:
+   - Node A: 0ms delay
+   - Node B: 2ms delay
+   - Node C: 4ms delay
+6. Result: 3 transmissions from different locations
+   → Maximum probability of successful delivery
 
-Scenario 3: Locally generated message
-──────────────────────────────────────
+Scenario 3: Mixed reception - Selective diversity (Balanced)
+─────────────────────────────────────────────────────────────
+1. Two nodes receive:
+   - Node A: RSSI -78 dBm (GOOD)
+   - Node C: RSSI -91 dBm (POOR)
+   - Node B: Did not receive
+2. Both send RX_NOTIFICATION via cable
+3. Wait 50ms to collect notifications
+4. Decision: Mixed quality → Use TOP 2 transmitters
+   - Node A (best RSSI) transmits at 0ms
+   - Node C (spatial diversity) transmits at 2ms
+   - Node B remains silent (didn't receive, no value added)
+5. Result: 2 transmissions (50% airtime savings vs full diversity)
+   → Good balance of coverage and efficiency
+
+Scenario 4: Delivery failure - Fallback escalation (Adaptive)
+──────────────────────────────────────────────────────────────
+1. Initial attempt: Node C transmits (best RSSI)
+2. Expected ACK timeout expires (no ACK received)
+3. Fallback triggered via cable: RETRANSMIT_REQUEST
+4. Remaining nodes (A and B) now transmit with delays
+5. Result: Escalated from 1 → 3 transmissions
+   → Started efficient, escalated to reliable when needed
+
+Scenario 5: Critical message - Force full diversity (Override)
+───────────────────────────────────────────────────────────────
+1. Emergency alert packet received (portnum = ADMIN_APP)
+2. Packet flagged as "want_ack" + high priority
+3. Configuration override: critical_ports_full_diversity = true
+4. Decision: Ignore RSSI optimization → ALL transmit
+5. Result: Maximum reliability for critical messages
+   → Airtime cost accepted for safety-critical traffic
+
+Scenario 6: Locally generated message (Cable distribution)
+───────────────────────────────────────────────────────────
 1. User on Node B sends text message
 2. Node B sends PACKET_DISTRIBUTION via cable
-3. Nodes A and C receive via cable
-4. ALL nodes retransmit via radio with staggered delays
-5. Result: Message propagates from 3 locations simultaneously
+   {packet_id, payload, local_origin: true, rssi: N/A}
+3. All nodes receive via cable (guaranteed)
+4. Decision: Local origin, no RSSI data
+   → Default to configured strategy:
+   * If tx_strategy=ADAPTIVE → Use best positioned node (configurable)
+   * If tx_strategy=FULL_DIVERSITY → All transmit
+5. Result: Depends on configuration and network conditions
 ```
 
 **Key Design Decisions**:
+- **RSSI-based intelligence**: Share reception quality via cable to make informed decisions
+- **Dynamic scaling**: Use 1, 2, or N transmitters based on conditions
+- **Threshold-based**: RSSI thresholds determine poor/good reception (configurable)
+- **Fallback mechanism**: Start efficient, escalate to reliable if delivery fails
+- **Message priority**: Critical messages override optimization for maximum reliability
 - **Staggered timing** (2ms per node): Reduces direct collisions between cluster members
 - **Deduplication by packet_id**: Each packet processed exactly once, even if received multiple times
-- **No election protocol**: Simpler implementation, no coordination overhead
-- **Cable guarantees delivery**: Even nodes with poor radio reception get the packet and can retransmit
+- **Cable guarantees delivery**: All nodes receive via cable, decision is about TX coordination
 
 ### Loop Prevention and Deduplication
 
@@ -216,18 +305,39 @@ Scenario 3: Locally generated message
 
 ## Benefits
 
-✅ **Maximum Coverage**: Multiple simultaneous transmissions provide omnidirectional reach
-✅ **Extreme Reliability**: ~99% delivery probability vs ~70% with single node
+### Reliability Benefits
+✅ **Maximum Coverage**: Multiple simultaneous transmissions provide omnidirectional reach when needed
+✅ **Extreme Reliability**: ~99% delivery probability vs ~70% with single node (in Full Diversity mode)
 ✅ **Spatial Diversity**: Different propagation paths overcome obstacles and interference
 ✅ **Guaranteed Distribution**: Cable ensures all cluster members get every packet
 ✅ **Graceful Degradation**: System continues working even if some nodes fail
 ✅ **Obstruction Resilient**: Walls, buildings, terrain affect each path differently
+
+### Efficiency Benefits (Adaptive Strategy)
+✅ **Intelligent Airtime Usage**: ~48% airtime savings vs always transmitting from all nodes
+✅ **Dynamic Scaling**: Uses 1-N transmitters based on actual RF conditions
+✅ **Duty Cycle Friendly**: 2x throughput vs Full Diversity in EU868 regions
+✅ **Fallback Protection**: Starts efficient, escalates to reliable when needed
+✅ **Priority-Based**: Critical messages get full diversity, normal traffic optimized
+
+### Infrastructure Benefits
 ✅ **Extended Range**: Cable can span hundreds of meters (1200m for RS-485)
 ✅ **Cost Effective**: RS-485 hardware ~$0.50 per node
 ✅ **Backward Compatible**: Transparent to existing mesh nodes
 ✅ **No Protocol Changes**: Uses existing MeshPacket format (in Transparent mode)
+✅ **Flexible Configuration**: Choose reliability, efficiency, or adaptive balance
 
-**Trade-off**: Increased airtime usage (N transmissions per packet) in exchange for maximum reliability and coverage. Ideal for critical infrastructure, emergency communications, or areas where reliability matters more than bandwidth efficiency.
+### The Best of Both Worlds
+**Adaptive Strategy achieves**:
+- ⚡ **Efficiency** of single-node transmission when conditions are good
+- 🛡️ **Reliability** of multi-node diversity when conditions are poor
+- 🎯 **Intelligence** to know the difference automatically
+- 🔄 **Adaptability** to changing RF environment in real-time
+
+**Trade-offs by Mode**:
+- **Full Diversity**: Maximum reliability, 3x airtime cost
+- **Intelligent Select**: Maximum efficiency, some reliability loss
+- **Adaptive Hybrid**: Best balance - 1.55x airtime cost, near-maximum reliability
 
 ## Configuration (Protobuf Extension)
 
@@ -258,12 +368,32 @@ message WiredClusterConfig {
 
     bool bridge_to_mesh = 10;
 
-    // Retransmission control
-    uint32 tx_delay_per_member_ms = 11;  // Default: 2ms stagger between nodes
-    bool retransmit_all = 12;  // Default: true (all nodes retransmit)
+    // TX Strategy Selection
+    enum TxStrategy {
+        FULL_DIVERSITY = 0;     // All nodes always retransmit (max reliability)
+        INTELLIGENT_SELECT = 1; // Best node(s) only (max efficiency)
+        ADAPTIVE_HYBRID = 2;    // Dynamic decision based on conditions (recommended)
+    }
+    TxStrategy tx_strategy = 11;  // Default: ADAPTIVE_HYBRID
 
-    // Optional: Selective retransmission (future enhancement)
-    repeated uint32 retransmit_port_nums = 13;  // If set, only retransmit these port numbers
+    // Retransmission control
+    uint32 tx_delay_per_member_ms = 12;  // Default: 2ms stagger between nodes
+    uint32 rx_notification_window_ms = 13;  // Default: 50ms to collect RSSI data
+
+    // Adaptive strategy parameters
+    int32 rssi_threshold_good = 14;  // Default: -85 dBm (better = good signal)
+    int32 rssi_threshold_poor = 15;  // Default: -95 dBm (worse = very poor)
+    uint32 max_transmitters = 16;    // Default: 3 (cap on diversity transmission)
+    bool enable_fallback = 17;       // Default: true (escalate if delivery fails)
+
+    // Message priority overrides
+    bool critical_ports_full_diversity = 18;  // Default: true
+    repeated uint32 critical_port_nums = 19;  // Ports that always use full diversity
+    // Default: [TEXT_MESSAGE_APP, ADMIN_APP, POSITION_APP]
+
+    // Airtime optimization
+    repeated uint32 suppress_retransmit_ports = 20;  // Ports to never retransmit
+    // Example: [TELEMETRY_APP, TRACEROUTE_APP] for duty-cycle limited regions
 }
 ```
 
@@ -279,65 +409,118 @@ message WiredClusterConfig {
 - Member table management
 - Heartbeat and health checks
 
-### Phase 3: Distributed Retransmission (Critical)
+### Phase 3: Full Diversity Mode (Baseline)
 - Implement staggered timing based on member_id
 - Collision avoidance through time slots
 - Deduplication by packet_id
 - All nodes retransmit with coordinated delays
+- **Deliverable**: Full reliability, simple implementation
 
 ### Phase 4: Transparent Cluster
 - Shared Node ID
 - NodeDB synchronization
 - Configuration persistence
 
-### Phase 5: Loop Prevention & Optimization
+### Phase 5: Loop Prevention & Basic Optimization
 - Robust deduplication
 - Metrics and telemetry
-- Performance tuning
+- Performance tuning for Full Diversity mode
 
-### Phase 6+: Advanced Features
-- Distributed mode
+### Phase 6: Adaptive Strategy (Intelligence)
+- Implement RX_NOTIFICATION with RSSI sharing
+- TX decision algorithm based on reception quality
+- RSSI threshold configuration
+- Fallback mechanism for failed deliveries
+- **Deliverable**: Intelligent airtime efficiency while maintaining reliability
+
+### Phase 7: Message Priority System
+- Port-based strategy overrides
+- Critical messages force full diversity
+- Suppress retransmission for low-priority traffic
+- Dynamic priority based on network conditions
+- **Deliverable**: Fine-grained control for EU868 duty cycle compliance
+
+### Phase 8+: Advanced Features
+- Distributed mode (individual Node IDs)
 - Additional bus types (CAN, Ethernet)
 - QoS and intelligent routing
+- Machine learning for optimal threshold tuning
+- Network-wide coordination between multiple clusters
 
 ## Airtime and Duty Cycle Considerations
 
-**Impact**: Each packet results in N transmissions (where N = cluster size)
+### Airtime Impact by Strategy
 
-### Airtime Analysis
+| Strategy | Avg TX per packet | Best Case | Worst Case | Efficiency |
+|----------|-------------------|-----------|------------|------------|
+| **Full Diversity** | N (all nodes) | N TX | N TX | Low (1.0x baseline) |
+| **Intelligent Select** | 1-2 nodes | 1 TX | 2 TX | High (3x-6x better) |
+| **Adaptive Hybrid** | 1-N dynamic | 1 TX | N TX | **Variable (2x-4x better)** |
 
-| Region | Duty Cycle | Max Airtime/hour | Single Node (packets/hr) | 3-Node Cluster (packets/hr) |
-|--------|------------|------------------|-------------------------|---------------------------|
-| **EU868** | 1% (36s/h) | 36 seconds | ~360 | ~120 |
-| **US915** | None | Unlimited | Thousands | Thousands |
+### Detailed Analysis for 3-Node Cluster
 
-**For EU868** (duty cycle restricted):
-- A 3-node cluster uses 3x the airtime
-- Reduces packet capacity to 1/3
-- **Mitigation strategies**:
-  1. Selective retransmission: Only retransmit critical messages (TEXT, POSITION, NODEINFO)
-  2. Configurable per port number
-  3. Time-based throttling during high traffic
+**Scenario Distribution** (estimated typical network):
+- 60% packets: Good reception (RSSI > -85 dBm) → 1 transmitter
+- 25% packets: Mixed reception → 2 transmitters
+- 15% packets: Poor reception (RSSI < -85 dBm) → 3 transmitters
+
+**Adaptive Hybrid Average**:
+- (0.60 × 1) + (0.25 × 2) + (0.15 × 3) = **1.55 transmissions per packet**
+- **~48% airtime savings** vs Full Diversity (3 TX)
+- **Only 55% more** than single node (1 TX)
+
+### Regional Comparison
+
+| Region | Duty Cycle | Strategy | Packets/hr | vs Single Node | vs Full Diversity |
+|--------|------------|----------|------------|----------------|-------------------|
+| **EU868** | 1% | Single Node | ~360 | 100% | +200% |
+| **EU868** | 1% | **Adaptive** | ~232 | **64%** | **+93%** |
+| **EU868** | 1% | Full Diversity | ~120 | 33% | - |
+| **US915** | None | Any | Thousands | No limit | No limit |
+
+### Benefits of Adaptive Strategy
+
+**For EU868** (duty cycle critical):
+- ✅ **2x throughput** vs Full Diversity mode
+- ✅ Maintains high reliability (diversity when needed)
+- ✅ Efficient for normal traffic (single TX when good signal)
+- ✅ Critical messages still get full diversity
 
 **For US915** (no duty cycle):
-- No restrictions
-- Ideal for this approach
-- Full redundancy without regulatory concerns
+- ✅ Reduces channel congestion
+- ✅ Allows more nodes on network
+- ✅ Lowers power consumption
+- ✅ Still provides reliability when conditions degrade
 
-### Configuration Example
+### Configuration Examples
 
+**Example 1: EU868 Optimal (Duty Cycle Limited)**
 ```protobuf
-// For duty-cycle-limited regions
-retransmit_all = false;
-retransmit_port_nums = [
-    PortNum_TEXT_MESSAGE_APP,
-    PortNum_POSITION_APP,
-    PortNum_NODEINFO_APP
-];
-// Telemetry not retransmitted to save airtime
+tx_strategy = ADAPTIVE_HYBRID;
+rssi_threshold_good = -85;  // Conservative threshold
+enable_fallback = true;     // Escalate if needed
+critical_ports_full_diversity = true;
+critical_port_nums = [TEXT_MESSAGE_APP, ADMIN_APP];
+suppress_retransmit_ports = [TELEMETRY_APP, TRACEROUTE_APP];
 ```
 
-**Recommendation**: Start with US915 testing, add selective retransmission for EU868 compliance.
+**Example 2: US915 Reliability Focus (No Duty Cycle)**
+```protobuf
+tx_strategy = ADAPTIVE_HYBRID;
+rssi_threshold_good = -75;  // Higher bar for "good"
+rssi_threshold_poor = -90;  // More likely to use full diversity
+max_transmitters = 3;       // No limit needed
+enable_fallback = true;
+```
+
+**Example 3: Emergency/Critical Installation (Maximum Reliability)**
+```protobuf
+tx_strategy = FULL_DIVERSITY;
+// All packets always transmitted by all nodes
+// Accept airtime cost for mission-critical reliability
+```
+
+**Recommendation**: Start with ADAPTIVE_HYBRID for best balance of reliability and efficiency.
 
 ## Hardware Requirements
 
@@ -360,9 +543,23 @@ retransmit_port_nums = [
 4. **Typical cluster size?** 2-3 nodes or 10+ nodes?
 5. **Power supply?** PoE, shared DC, or independent batteries?
 6. **Should this be a separate module or core feature?**
-7. **Airtime concerns**: Is 3x airtime usage acceptable for use cases requiring maximum reliability?
-8. **Regional priority**: Should we optimize for US915 (no duty cycle) first, or EU868 (duty cycle limited)?
-9. **Selective retransmission**: Should we support per-port-number filtering from day one, or add later?
+
+### Strategy-Specific Questions
+7. **Default strategy preference**: Should default be Full Diversity (max reliability) or Adaptive Hybrid (balanced)?
+8. **RSSI threshold values**: Are -85 dBm (good) and -95 dBm (poor) reasonable defaults?
+9. **Coordination window**: Is 50ms acceptable latency to collect RSSI data before TX decision?
+10. **Fallback mechanism**: Should failed deliveries automatically trigger additional transmitters?
+
+### Regional and Airtime Questions
+11. **Regional priority**: Should we optimize for US915 (no duty cycle) first, or EU868 (duty cycle limited)?
+12. **EU868 viability**: Does the Adaptive strategy (1.55x avg airtime) make clusters practical for EU868?
+13. **Critical message definition**: Which port numbers should default to full diversity?
+    - Suggested: TEXT_MESSAGE_APP, ADMIN_APP, POSITION_APP
+    - Suppress: TELEMETRY_APP, TRACEROUTE_APP
+
+### Implementation Priority
+14. **Phase priority**: Should we implement Full Diversity first (simpler) then add Adaptive, or go straight to Adaptive?
+15. **Configuration complexity**: Is the proposed protobuf config too complex, or appropriately detailed?
 
 ## Related Work
 
@@ -376,19 +573,42 @@ This feature would extend existing abstractions rather than replace them.
 ## Willingness to Contribute
 
 I am willing to implement this feature and submit PRs. Before starting development, I would like community feedback on:
-- **Architecture validation**: Is distributed retransmission (all nodes TX) acceptable given airtime trade-offs?
+- **Architecture validation**: Is the three-strategy approach (Full/Intelligent/Adaptive) the right balance?
 - **Transparent vs Distributed mode priority**: Which should be implemented first?
 - **Transport layer priority**: RS-485, CAN, or Ethernet first? (Leaning toward RS-485 for cost/simplicity)
-- **Duty cycle strategy**: Implement selective retransmission from Phase 1, or add later?
+- **Strategy implementation order**:
+  - Option A: Full Diversity (Phase 3) → Adaptive (Phase 6) - Safer, incremental
+  - Option B: Jump to Adaptive from start - More complex, but better end result
 - **Integration points**: Any conflicts with existing RadioInterface implementations?
 - **Testing methodology**: Hardware setups and validation criteria
+- **RSSI threshold tuning**: How to determine optimal values for different regions/environments?
 
-**Initial Approach**: Planning to start with:
-1. RS-485 transport on ESP32
-2. Transparent Cluster mode (shared Node ID)
-3. All nodes retransmit (no selective filtering initially)
-4. Target US915 region first (no duty cycle constraints)
-5. Add EU868 optimizations in later phase
+**Proposed Initial Approach**: Planning to start with:
+1. **Hardware**: RS-485 transport on ESP32 (cost effective, simple)
+2. **Mode**: Transparent Cluster mode (shared Node ID)
+3. **Strategy Path A** (Recommended):
+   - Phase 3: Implement Full Diversity first (all nodes always TX)
+   - Validate reliability and stability
+   - Phase 6: Add Adaptive intelligence on proven foundation
+4. **Strategy Path B** (Alternative):
+   - Jump directly to Adaptive Hybrid implementation
+   - More complex but reaches end goal faster
+5. **Region**: Start with US915 testing (no duty cycle pressure)
+6. **Validation**: EU868 compliance testing once Adaptive is working
+
+**Development Philosophy**:
+- **Incremental**: Each phase delivers working, usable functionality
+- **Data-driven**: Collect real-world RSSI data to validate thresholds
+- **Configurable**: Allow users to choose strategy based on their needs
+- **Backward compatible**: Ensure no disruption to existing mesh networks
+
+**Timeline Estimate**:
+- Phases 1-3 (Basic + Full Diversity): 2-3 months
+- Phase 4-5 (Transparent + Loop prevention): 1-2 months
+- Phase 6-7 (Adaptive + Priority): 2-3 months
+- **Total to production-ready Adaptive system**: 5-8 months
+
+Community feedback will help prioritize features and validate the approach before significant development begins.
 
 ## References
 
@@ -408,7 +628,9 @@ I am willing to implement this feature and submit PRs. Before starting developme
 - **Advantage**: No member left behind, even with poor radio conditions
 
 **Philosophy**:
-- **Reliability over Efficiency**: Use more airtime but guarantee delivery
+- **Adaptive Intelligence**: Use what you need, when you need it
+- **Reliability when Critical**: Full diversity for important messages or poor conditions
+- **Efficiency when Possible**: Single transmission when conditions are good
 - **Infrastructure over Ad-hoc**: Suitable for permanent installations (buildings, sites)
 - **Coordination over Competition**: Nodes cooperate via cable rather than competing for airtime
 
@@ -417,11 +639,15 @@ I am willing to implement this feature and submit PRs. Before starting developme
 - Emergency communication infrastructure
 - Critical message delivery (safety, alerts)
 - Areas with complex RF propagation (urban, multi-floor)
+- **EU868 regions** (Adaptive mode provides duty cycle efficiency)
+- **Mixed traffic** (critical + telemetry) with priority system
 
-**Not Ideal For**:
-- Mobile/portable deployments (cable impractical)
-- Bandwidth-constrained networks (duty cycle limits)
-- Networks with mostly non-critical traffic (telemetry)
+**Less Ideal For**:
+- Mobile/portable deployments (cable impractical, though CAN bus viable for vehicles)
+- **Very sparse networks** (single node may be sufficient)
+- **Dense mesh networks** (may not need additional reliability)
+
+**Key Insight**: Adaptive strategy dramatically expands viable use cases by removing the "bandwidth-constrained" limitation. EU868 networks can now benefit from cluster reliability without excessive duty cycle consumption.
 
 ---
 
